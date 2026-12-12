@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -27,6 +28,15 @@ type Config struct {
 	// HTTP listen address (host:port). Default :8409 (HDHomeRun convention is :80
 	// but we run behind NPM / Tailscale).
 	ListenAddr string
+
+	// CONDUCTOR_TRUSTED_CIDRS: optional comma-separated IP/CIDR allowlist for
+	// unauthenticated HDHomeRun, streaming, EPG, metrics, and poster routes.
+	// Empty leaves those routes unrestricted for backwards compatibility.
+	TrustedCIDRs []netip.Prefix
+
+	// CONDUCTOR_LOGO_CIDRS: optional comma-separated IP/CIDR allowlist granted
+	// additional read access to GET /logos/{filename} when TrustedCIDRs is set.
+	LogoCIDRs []netip.Prefix
 
 	// BaseURL Plex will use to reach this device. Must be set explicitly when
 	// running behind a reverse proxy or on a non-default port. Falls back to
@@ -402,6 +412,15 @@ func Load() (Config, error) {
 		}
 	}
 
+	trustedCIDRs, err := parseCIDRList(os.Getenv("CONDUCTOR_TRUSTED_CIDRS"))
+	if err != nil {
+		return Config{}, fmt.Errorf("CONDUCTOR_TRUSTED_CIDRS: %w", err)
+	}
+	logoCIDRs, err := parseCIDRList(os.Getenv("CONDUCTOR_LOGO_CIDRS"))
+	if err != nil {
+		return Config{}, fmt.Errorf("CONDUCTOR_LOGO_CIDRS: %w", err)
+	}
+
 	baseURL := os.Getenv("CONDUCTOR_BASE_URL")
 	if baseURL == "" {
 		baseURL = guessBaseURL(listen)
@@ -409,6 +428,8 @@ func Load() (Config, error) {
 
 	return Config{
 		ListenAddr:               listen,
+		TrustedCIDRs:             trustedCIDRs,
+		LogoCIDRs:                logoCIDRs,
 		BaseURL:                  baseURL,
 		DeviceID:                 deviceID,
 		TunerCount:               tunerCount,
@@ -683,4 +704,41 @@ func parseUpstreamProxy(raw string) (*url.URL, error) {
 		return nil, errors.New("want an http(s) URL with an explicit host and port")
 	}
 	return u, nil
+}
+
+// parseCIDRList parses comma-separated IP addresses or CIDR prefixes. Bare IP
+// addresses are normalized to /32 (IPv4) or /128 (IPv6) prefixes.
+func parseCIDRList(raw string) ([]netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		if strings.Contains(token, "/") {
+			prefix, err := netip.ParsePrefix(token)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CIDR %q: %w", token, err)
+			}
+			if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+			}
+			out = append(out, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(token)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IP %q: %w", token, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no valid IP or CIDR entries in %q", raw)
+	}
+	return out, nil
 }

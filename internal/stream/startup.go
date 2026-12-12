@@ -304,11 +304,13 @@ type upstreamAttempt struct {
 	replay      bool
 	contentType string
 
-	diag       attemptDiagnostics
-	logger     *slog.Logger
-	streamID   string
-	stage      string
-	mediaReady atomic.Bool
+	diag           attemptDiagnostics
+	logger         *slog.Logger
+	streamID       string
+	stage          string
+	mediaReady     atomic.Bool
+	placeholders   *placeholderCooldown
+	placeholderURL string
 
 	// Progress-leased startup extension (see the constants). timerMu makes
 	// lease renewals race-safe against the markMediaReady/Close timer stop.
@@ -433,6 +435,8 @@ func (a *upstreamAttempt) open(hc *http.Client, rawURL, userAgent string, classi
 	}
 
 	if resp.ContentLength < minFinitePreflightBytes || resp.ContentLength > maxFinitePreflightBytes {
+		a.placeholders = placeholders
+		a.placeholderURL = rawURL
 		a.stage = "stream"
 		a.armStartupProgressLease()
 		return nil
@@ -479,6 +483,8 @@ func (a *upstreamAttempt) open(hc *http.Client, rawURL, userAgent string, classi
 		return a.wrap("classify", ErrPlaceholderMedia)
 	}
 
+	a.placeholders = placeholders
+	a.placeholderURL = rawURL
 	// The finite body is already at EOF. Replay the validated/declined bytes
 	// from memory; Read must not count them a second time in diagnostics.
 	a.closeBody()
@@ -558,6 +564,9 @@ func (a *upstreamAttempt) markMediaReady() error {
 	}
 	a.mediaReady.Store(true)
 	a.stage = "stream"
+	if a.placeholders != nil && a.placeholderURL != "" {
+		a.placeholders.clear(a.placeholderURL)
+	}
 	return nil
 }
 

@@ -113,6 +113,8 @@ func main() {
 		LogosDir:       cfg.LogosDir,
 		LogoBaseURL:    cfg.LogoBaseURL,
 		PosterCacheDir: cfg.PosterCacheDir,
+		TrustedCIDRs:   cfg.TrustedCIDRs,
+		LogoCIDRs:      cfg.LogoCIDRs,
 		SeedLineup:     hdhr.SeedLineup(cfg.BaseURL),
 	}
 
