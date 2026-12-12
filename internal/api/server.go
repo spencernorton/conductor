@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +57,12 @@ type Deps struct {
 	LogosDir       string                // optional; when set, mounts GET /logos/{filename}
 	LogoBaseURL    string                // optional; XMLTV channel logos use it instead of Device.BaseURL
 	PosterCacheDir string                // optional; when set, mounts GET /posters/branded/{channel_id}.jpg
+	// TrustedCIDRs restricts unauthenticated HDHomeRun, stream, EPG, metrics,
+	// poster, and root routes to matching peer IPs when non-empty.
+	TrustedCIDRs []netip.Prefix
+	// LogoCIDRs grants additional peer IPs access to GET /logos/{filename} when
+	// TrustedCIDRs is non-empty.
+	LogoCIDRs []netip.Prefix
 	// SeedLineup is used when DB is nil (Phase 0 / dev convenience).
 	SeedLineup []hdhr.Channel
 }
@@ -64,17 +72,28 @@ func NewRouter(d Deps) http.Handler {
 
 	hh := hdhr.New(d.Device, lineupFunc(d, d.Device.BaseURL))
 
+	trusted := func(h http.HandlerFunc) http.HandlerFunc {
+		return requireCIDR(d.TrustedCIDRs, http.Error, h)
+	}
+	trustedBodyless := func(h http.HandlerFunc) http.HandlerFunc {
+		return requireCIDR(d.TrustedCIDRs, bodylessError, h)
+	}
+	var logoAllowed []netip.Prefix
+	if len(d.TrustedCIDRs) > 0 {
+		logoAllowed = append(append([]netip.Prefix{}, d.TrustedCIDRs...), d.LogoCIDRs...)
+	}
+
 	// HDHomeRun emulator surface.
-	mux.HandleFunc("GET /discover.json", hh.Discover)
-	mux.HandleFunc("GET /lineup.json", hh.LineupJSON)
-	mux.HandleFunc("GET /lineup.xml", hh.LineupXML)
-	mux.HandleFunc("GET /lineup_status.json", hh.LineupStatus)
-	mux.HandleFunc("GET /device.xml", hh.DeviceXML)
+	mux.HandleFunc("GET /discover.json", trusted(hh.Discover))
+	mux.HandleFunc("GET /lineup.json", trusted(hh.LineupJSON))
+	mux.HandleFunc("GET /lineup.xml", trusted(hh.LineupXML))
+	mux.HandleFunc("GET /lineup_status.json", trusted(hh.LineupStatus))
+	mux.HandleFunc("GET /device.xml", trusted(hh.DeviceXML))
 
 	// Plex hits `/auto/v<num>`. Go's ServeMux does not support partial-segment
 	// wildcards, so we register `/auto/{vch}` and strip the `v` prefix in
 	// the handler. The URL Plex sees from /lineup.json is unchanged.
-	mux.HandleFunc("GET /auto/{vch}", streamHandler(d, http.Error, false))
+	mux.HandleFunc("GET /auto/{vch}", trusted(streamHandler(d, http.Error, false)))
 
 	// Jellyfin tunes the same lineup under /jellyfin. Its HTTP tuner copies
 	// any response body as media without checking the status, so stream
@@ -84,9 +103,9 @@ func NewRouter(d Deps) http.Handler {
 	jd := d.Device
 	jd.BaseURL += "/jellyfin"
 	jh := hdhr.New(jd, lineupFunc(d, jd.BaseURL))
-	mux.HandleFunc("GET /jellyfin/discover.json", jh.Discover)
-	mux.HandleFunc("GET /jellyfin/lineup.json", jh.LineupJSON)
-	mux.HandleFunc("GET /jellyfin/auto/{vch}", streamHandler(d, bodylessError, true))
+	mux.HandleFunc("GET /jellyfin/discover.json", trusted(jh.Discover))
+	mux.HandleFunc("GET /jellyfin/lineup.json", trusted(jh.LineupJSON))
+	mux.HandleFunc("GET /jellyfin/auto/{vch}", trustedBodyless(streamHandler(d, bodylessError, true)))
 
 	// Admin CRUD (Phase 1+). Wraps in auth middleware (or no-op when disabled).
 	if d.DB != nil {
@@ -107,19 +126,19 @@ func NewRouter(d Deps) http.Handler {
 		eo.LogoBaseURL = d.LogoBaseURL
 		// Gzip: 13K+ programmes serialize to multi-MB XML and Plex
 		// re-fetches every ~12h; XMLTV compresses ~10× (audit Q5).
-		mux.HandleFunc("GET /xmltv.xml", gzipped(eo.ServeHTTP))
-		mux.HandleFunc("GET /epg.xml", gzipped(eo.ServeHTTP))
+		mux.HandleFunc("GET /xmltv.xml", trusted(gzipped(eo.ServeHTTP)))
+		mux.HandleFunc("GET /epg.xml", trusted(gzipped(eo.ServeHTTP)))
 
 		// Jellyfin's XMLTV reader parses provider ids only in its own spelling.
 		jo := epg.NewOutput(d.DB, d.Device.BaseURL)
 		jo.LogoBaseURL = d.LogoBaseURL
 		jo.JellyfinIDs = true
-		mux.HandleFunc("GET /jellyfin/xmltv.xml", gzipped(jo.ServeHTTP))
+		mux.HandleFunc("GET /jellyfin/xmltv.xml", trusted(gzipped(jo.ServeHTTP)))
 	}
 
 	// Prometheus exposition (audit Q1). Unauthenticated like /healthz —
 	// Conductor is Tailscale/LAN-only and the payload is operational only.
-	mux.Handle("GET /metrics", metrics.Handler())
+	mux.HandleFunc("GET /metrics", trusted(metrics.Handler().ServeHTTP))
 
 	// DVR-as-Indexer (Phase 3a). Torznab indexer + grab handler.
 	// Auth is via apikey query param (Prowlarr convention); NOT the
@@ -136,7 +155,7 @@ func NewRouter(d Deps) http.Handler {
 	// not sensitive, and Plex/iOS/etc. fetch unauth'd.
 	if d.LogosDir != "" {
 		ls := logo.New(d.LogosDir)
-		mux.HandleFunc("GET /logos/{filename}", ls.ServeHTTP)
+		mux.HandleFunc("GET /logos/{filename}", requireCIDR(logoAllowed, http.Error, ls.ServeHTTP))
 	}
 
 	// Branded fallback posters. Public (Plex/iOS fetch unauth'd, like
@@ -145,11 +164,11 @@ func NewRouter(d Deps) http.Handler {
 	// on disk under PosterCacheDir/branded/.
 	if d.PosterCacheDir != "" && d.LogosDir != "" && d.DB != nil {
 		ps := poster.New(d.PosterCacheDir, d.LogosDir, d.DB)
-		mux.HandleFunc("GET /posters/branded/{channel_id}", ps.ServeHTTP)
+		mux.HandleFunc("GET /posters/branded/{channel_id}", trusted(ps.ServeHTTP))
 	}
 	if d.PosterCacheDir != "" {
 		as := poster.NewAssetServer(d.PosterCacheDir)
-		mux.HandleFunc("GET /posters/assets/{asset_path...}", as.ServeHTTP)
+		mux.HandleFunc("GET /posters/assets/{asset_path...}", trusted(as.ServeHTTP))
 	}
 
 	// Health.
@@ -163,7 +182,7 @@ func NewRouter(d Deps) http.Handler {
 
 	// Root: tiny landing page. Use /{$} (Go 1.22 mux syntax) so this handler
 	// matches exactly "/" and doesn't shadow other registered prefixes.
-	mux.HandleFunc("GET /{$}", rootHandler(d))
+	mux.HandleFunc("GET /{$}", trusted(rootHandler(d)))
 
 	return logging(d.Logger, mux)
 }
@@ -593,4 +612,37 @@ func writeJSON(w http.ResponseWriter, v any) {
 func trimZero(n float64) string {
 	s := strconv.FormatFloat(n, 'f', -1, 64)
 	return s
+}
+
+// requireCIDR restricts a handler to direct TCP peer addresses matching at
+// least one prefix in allowed. When allowed is empty, every caller passes
+// through. Forwarded headers are deliberately ignored so untrusted clients
+// cannot spoof a local peer address.
+func requireCIDR(
+	allowed []netip.Prefix,
+	writeErr func(http.ResponseWriter, string, int),
+	next http.HandlerFunc,
+) http.HandlerFunc {
+	if len(allowed) == 0 {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		host := r.RemoteAddr
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			writeErr(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		addr = addr.Unmap()
+		for _, prefix := range allowed {
+			if prefix.Contains(addr) {
+				next(w, r)
+				return
+			}
+		}
+		writeErr(w, "forbidden", http.StatusForbidden)
+	}
 }

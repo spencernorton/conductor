@@ -83,3 +83,77 @@ func TestIntegrationSourceHealthRecoversProportionally(t *testing.T) {
 		t.Fatalf("thirty clean sessions: health=%.4f, want capped at 1.0", got)
 	}
 }
+
+func TestIntegrationDegradedPrimaryYieldsToHealthyBackup(t *testing.T) {
+	skipIfNoIntegration(t)
+	db := freshDB(t)
+	ctx := context.Background()
+	providerID, _ := seedProviderWithCredentials(t, db, 1, 1)
+	ch, err := db.CreateChannel(ctx, store.Channel{Number: 902, Name: "health-tier", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := db.CreateChannelSource(ctx, store.ChannelSource{
+		ChannelID: ch.ID, ProviderID: providerID, UpstreamURL: "http://p.test/primary",
+		Priority: 0, HealthScore: 0.25, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err := db.CreateChannelSource(ctx, store.ChannelSource{
+		ChannelID: ch.ID, ProviderID: providerID, UpstreamURL: "http://p.test/backup",
+		Priority: 1, HealthScore: 0.85, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sources, err := db.ListSourcesForChannel(ctx, ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 2 || sources[0].ID != backup.ID || sources[1].ID != primary.ID {
+		t.Fatalf("degraded primary order = [%s, %s], want healthy backup first", sources[0].ID, sources[1].ID)
+	}
+
+	// A recent failure keeps the degraded primary behind the healthy backup.
+	if err := db.MarkSourceFailure(ctx, primary.ID); err != nil {
+		t.Fatal(err)
+	}
+	sources, err = db.ListSourcesForChannel(ctx, ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sources[0].ID != backup.ID {
+		t.Fatalf("recently failed primary overtook healthy backup: got %s first", sources[0].ID)
+	}
+
+	// After the 6-hour demotion cooldown elapses, the primary is eligible for a recovery probe.
+	if _, err := db.Pool.Exec(ctx, `UPDATE channel_source SET last_failure_at = now() - interval '7 hours' WHERE id = $1`, primary.ID); err != nil {
+		t.Fatal(err)
+	}
+	sources, err = db.ListSourcesForChannel(ctx, ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sources[0].ID != primary.ID {
+		t.Fatalf("aged degraded primary did not re-promote for recovery probe: got %s first", sources[0].ID)
+	}
+
+	// A fresh failure re-demotes it; recovering health_score >= 0.5 immediately reclaims priority=0 order.
+	if err := db.MarkSourceFailure(ctx, primary.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := db.MarkSourceSuccess(ctx, primary.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sources, err = db.ListSourcesForChannel(ctx, ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sources[0].ID != primary.ID {
+		t.Fatalf("recovered primary (health=%.2f) did not reclaim first place", sources[1].HealthScore)
+	}
+}

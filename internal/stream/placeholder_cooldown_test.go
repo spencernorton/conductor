@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -31,8 +34,8 @@ func TestPlaceholderCooldownWindow(t *testing.T) {
 	if c.active("http://a", t0.Add(placeholderCooldownTTL)) {
 		t.Fatal("verdict outlived the window")
 	}
-	c.mark("http://b", t0.Add(placeholderCooldownTTL))
-	if _, ok := c.until["http://a"]; ok {
+	c.mark("http://b", t0.Add(placeholderCooldownMemoryTTL))
+	if _, ok := c.entries["http://a"]; ok {
 		t.Fatal("expired entry not pruned")
 	}
 }
@@ -97,5 +100,134 @@ func TestPlaceholderCooldownSparesProviderAcrossRetriesAndRetunes(t *testing.T) 
 	runUntilFailures("no-cooldown", nil, 3)
 	if got := hits.Load(); got < 3 {
 		t.Fatalf("control made %d provider requests, want >= 3", got)
+	}
+}
+
+func TestPlaceholderCooldownBackoffAndClear(t *testing.T) {
+	c := newPlaceholderCooldown()
+	t0 := time.Unix(2_000_000, 0)
+	url := "http://provider.example.test/live/1.ts"
+
+	want := []time.Duration{
+		placeholderCooldownTTL,
+		4 * time.Minute,
+		15 * time.Minute,
+		placeholderCooldownMaxTTL,
+		placeholderCooldownMaxTTL,
+	}
+	cur := t0
+	for i, d := range want {
+		c.mark(url, cur)
+		if !c.active(url, cur.Add(d-time.Nanosecond)) {
+			t.Fatalf("strike %d: inactive before %v", i+1, d)
+		}
+		if c.active(url, cur.Add(d)) {
+			t.Fatalf("strike %d: still active at %v", i+1, d)
+		}
+		cur = cur.Add(d + time.Second)
+	}
+
+	c.clear(url)
+	if c.active(url, cur) {
+		t.Fatal("clear did not reset active cooldown")
+	}
+	c.mark(url, cur)
+	if c.active(url, cur.Add(placeholderCooldownTTL)) {
+		t.Fatal("clear did not reset backoff strike count back to initial TTL")
+	}
+}
+
+func TestPlaceholderCooldownPreservedAcrossFailedNonPreflightStartup(t *testing.T) {
+	var mode atomic.Int32
+	blackBody := make([]byte, minFinitePreflightBytes+1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 0:
+			// Finite body classified as black placeholder.
+			w.Header().Set("Content-Type", "video/mp2t")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(blackBody)))
+			_, _ = w.Write(blackBody)
+		case 1:
+			// Chunked / unknown-length 200 with empty body (out-of-preflight branch).
+			w.Header().Set("Content-Type", "video/mp2t")
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	classifier := &staticFiniteClassifier{result: classificationResult{
+		kind:   classificationBlackPlaceholder,
+		reason: "test_black",
+	}}
+
+	c := newPlaceholderCooldown()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Strike 1: black placeholder enters 1m cooldown.
+	mode.Store(0)
+	a1 := newUpstreamAttempt(context.Background(), srv.URL, "s1", logger, 5*time.Second)
+	err := a1.open(srv.Client(), srv.URL, "test", classifier, c)
+	a1.finish(err)
+	if !errors.Is(err, ErrPlaceholderMedia) {
+		t.Fatalf("attempt 1 err = %v, want ErrPlaceholderMedia", err)
+	}
+	if c.entries[srv.URL].strikes != 1 {
+		t.Fatalf("after strike 1: strikes = %d, want 1", c.entries[srv.URL].strikes)
+	}
+
+	// Expire strike 1 window (keeping entry inside memory TTL), then return an
+	// empty unknown-length 200 that never reaches markMediaReady.
+	c.mu.Lock()
+	e := c.entries[srv.URL]
+	e.until = time.Now().Add(-time.Second)
+	c.entries[srv.URL] = e
+	c.mu.Unlock()
+
+	mode.Store(1)
+	a2 := newUpstreamAttempt(context.Background(), srv.URL, "s2", logger, 5*time.Second)
+	if err := a2.open(srv.Client(), srv.URL, "test", classifier, c); err != nil {
+		a2.finish(err)
+		t.Fatalf("attempt 2 open err = %v, want nil", err)
+	}
+	a2.finish(io.EOF)
+	if c.entries[srv.URL].strikes != 1 {
+		t.Fatalf("failed non-preflight attempt erased strike count: got %d, want 1", c.entries[srv.URL].strikes)
+	}
+
+	// Strike 2: next black placeholder must escalate to the 4m window, not reset to 1m.
+	mode.Store(0)
+	a3 := newUpstreamAttempt(context.Background(), srv.URL, "s3", logger, 5*time.Second)
+	err = a3.open(srv.Client(), srv.URL, "test", classifier, c)
+	a3.finish(err)
+	if !errors.Is(err, ErrPlaceholderMedia) {
+		t.Fatalf("attempt 3 err = %v, want ErrPlaceholderMedia", err)
+	}
+	c.mu.Lock()
+	entry := c.entries[srv.URL]
+	c.mu.Unlock()
+	if entry.strikes != 2 || entry.until.Sub(entry.lastSeen) != 4*time.Minute {
+		t.Fatalf("after strike 2: strikes=%d window=%v, want strikes=2 window=4m", entry.strikes, entry.until.Sub(entry.lastSeen))
+	}
+
+	// Once a subsequent stream reaches markMediaReady, strikes are cleared.
+	c.mu.Lock()
+	e = c.entries[srv.URL]
+	e.until = time.Now().Add(-time.Second)
+	c.entries[srv.URL] = e
+	c.mu.Unlock()
+
+	mode.Store(1)
+	a4 := newUpstreamAttempt(context.Background(), srv.URL, "s4", logger, 5*time.Second)
+	if err := a4.open(srv.Client(), srv.URL, "test", classifier, c); err != nil {
+		a4.finish(err)
+		t.Fatalf("attempt 4 open err = %v, want nil", err)
+	}
+	if err := a4.markMediaReady(); err != nil {
+		a4.finish(err)
+		t.Fatalf("attempt 4 markMediaReady err = %v", err)
+	}
+	a4.finish(nil)
+	if _, ok := c.entries[srv.URL]; ok {
+		t.Fatal("markMediaReady did not clear placeholder cooldown entry")
 	}
 }

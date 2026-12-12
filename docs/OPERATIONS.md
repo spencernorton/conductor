@@ -58,6 +58,8 @@ stays queued in Conductor, and Plex keeps the whole lead queued as before.
 | `CONDUCTOR_CRED_KEY` | Stable 32-byte hexadecimal credential-encryption key |
 | `CONDUCTOR_ADMIN_API_KEY` | Bearer key for administration |
 | `CONDUCTOR_AUTH_ENABLED` | Explicitly require admin authentication |
+| `CONDUCTOR_TRUSTED_CIDRS` | Optional comma-separated peer IP/CIDR allowlist for HDHomeRun, stream, XMLTV, metrics, poster, and root routes |
+| `CONDUCTOR_LOGO_CIDRS` | Optional extra peer IPs/CIDRs allowed to fetch `GET /logos/{filename}` when `CONDUCTOR_TRUSTED_CIDRS` is set |
 | `CONDUCTOR_DVR_INDEXER_KEY` | Optional Torznab/DVR integration key |
 | `CONDUCTOR_UPSTREAM_PROXY` | Optional provider-traffic proxy URL; may contain credentials |
 | `CONDUCTOR_TMDB_API_KEY` | Optional metadata enrichment key |
@@ -70,7 +72,7 @@ shell history, copied Compose output and public reports.
 
 The HDHomeRun and XMLTV surfaces are intended for Plex and are not admin
 interfaces. Keep the service on a trusted network. Require authentication for
-administration and restrict its routes at your reverse proxy. Do not expose
+administration and restrict its routes at your reverse proxy. Set `CONDUCTOR_TRUSTED_CIDRS` (and optionally `CONDUCTOR_LOGO_CIDRS` for a logo reverse proxy) when binding on a shared LAN or VPN so unauthenticated tuner, EPG, stream, and metrics routes only accept direct TCP connections from trusted peers. Do not expose
 PostgreSQL. The example stack is a starting point; configure TLS and network
 access controls before exposing a service beyond your trusted network.
 

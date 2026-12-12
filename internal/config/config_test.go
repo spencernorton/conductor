@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -213,5 +214,40 @@ func TestLoadDVRRetentionDefaults(t *testing.T) {
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), key) {
 			t.Fatalf("key=%s err=%v, want validation error", key, err)
 		}
+	}
+}
+
+func TestParseCIDRList(t *testing.T) {
+	got, err := parseCIDRList("")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty = (%v, %v), want (nil, nil)", got, err)
+	}
+	got, err = parseCIDRList("127.0.0.1/32, ::1, 192.0.2.0/24, 198.51.100.10")
+	if err != nil {
+		t.Fatalf("parseCIDRList valid: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("len = %d, want 4", len(got))
+	}
+	if got[1].String() != "::1/128" || got[3].String() != "198.51.100.10/32" {
+		t.Fatalf("normalized bare IPs = [%s, %s], want [::1/128, 198.51.100.10/32]", got[1], got[3])
+	}
+	if _, err := parseCIDRList("192.0.2.0/24, not-an-ip"); err == nil {
+		t.Fatal("expected error for invalid IP")
+	}
+	if _, err := parseCIDRList("192.0.2.0/99"); err == nil {
+		t.Fatal("expected error for invalid CIDR prefix")
+	}
+	if _, err := parseCIDRList(" , , "); err == nil {
+		t.Fatal("expected error for comma-only CIDR list")
+	}
+	mappedNet := netip.PrefixFrom(netip.AddrFrom16(netip.MustParseAddr("192.0.2.0").As16()), 120).String()
+	mappedHost := netip.AddrFrom16(netip.MustParseAddr("198.51.100.7").As16()).String()
+	mapped, err := parseCIDRList(mappedNet + ", " + mappedHost)
+	if err != nil || len(mapped) != 2 {
+		t.Fatalf("mapped = (%v, %v), want 2 entries", mapped, err)
+	}
+	if mapped[0].String() != "192.0.2.0/24" || mapped[1].String() != "198.51.100.7/32" {
+		t.Fatalf("mapped normalized = [%s, %s], want [192.0.2.0/24, 198.51.100.7/32]", mapped[0], mapped[1])
 	}
 }

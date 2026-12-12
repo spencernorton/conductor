@@ -241,10 +241,12 @@ func loadDVRForecastProviders(
 		SELECT ranked.channel_id, ranked.provider_id, p.capacity_domain,
 		       ranked.priority, ranked.health_score
 		  FROM (
-		        SELECT cs.channel_id, cs.provider_id, cs.priority, cs.health_score,
+		        SELECT cs.channel_id, cs.provider_id, cs.priority, cs.health_score, cs.last_failure_at,
 		               row_number() OVER (
 		                   PARTITION BY cs.channel_id, cs.provider_id
-		                   ORDER BY cs.priority ASC, cs.health_score DESC,
+		                   ORDER BY CASE WHEN cs.health_score >= 0.5 OR (cs.last_failure_at IS NOT NULL AND cs.last_failure_at <= now() - interval '6 hours') THEN 0 ELSE 1 END ASC,
+		                            CASE WHEN cs.health_score >= 0.5 OR (cs.last_failure_at IS NOT NULL AND cs.last_failure_at <= now() - interval '6 hours') THEN cs.priority ELSE 0 END ASC,
+		                            cs.health_score DESC, cs.priority ASC,
 		                            cs.provider_id ASC, cs.id ASC
 		               ) AS provider_rank
 		          FROM channel_source cs
@@ -252,8 +254,10 @@ func loadDVRForecastProviders(
 		       ) ranked
 		  JOIN provider p ON p.id = ranked.provider_id
 		 WHERE provider_rank = 1
-		 ORDER BY ranked.channel_id, ranked.priority ASC,
-		          ranked.health_score DESC, ranked.provider_id ASC`, channelIDs)
+		 ORDER BY ranked.channel_id,
+		          CASE WHEN ranked.health_score >= 0.5 OR (ranked.last_failure_at IS NOT NULL AND ranked.last_failure_at <= now() - interval '6 hours') THEN 0 ELSE 1 END ASC,
+		          CASE WHEN ranked.health_score >= 0.5 OR (ranked.last_failure_at IS NOT NULL AND ranked.last_failure_at <= now() - interval '6 hours') THEN ranked.priority ELSE 0 END ASC,
+		          ranked.health_score DESC, ranked.priority ASC, ranked.provider_id ASC`, channelIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list dvr forecast providers: %w", err)
 	}

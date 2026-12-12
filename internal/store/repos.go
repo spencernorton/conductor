@@ -415,14 +415,26 @@ func (db *DB) ListChannelSources(ctx context.Context) ([]ChannelSource, error) {
 	return out, rows.Err()
 }
 
+// SourceHealthyThreshold is the minimum health_score for a source to stay in
+// the healthy priority tier without waiting for its demotion cooldown.
+// Degraded sources (< 0.5) fall behind healthy backups for up to 6 hours after
+// their latest failure (or while last_failure_at is null) so broken primaries
+// do not force a failover penalty on every tune, then automatically become
+// eligible for a recovery probe once the 6-hour window expires.
+const SourceHealthyThreshold = 0.5
+
 // ListSourcesForChannel returns enabled sources in the exact stable order the
-// DVR forecast uses: priority, health, provider, then source identity.
+// DVR forecast uses: healthy or recovery-probe-eligible tier first (by priority
+// then health), recently degraded tier second (by health then priority), then
+// provider and source identity.
 func (db *DB) ListSourcesForChannel(ctx context.Context, channelID uuid.UUID) ([]ChannelSource, error) {
 	rows, err := db.Pool.Query(ctx, `
 		SELECT id, channel_id, provider_id, upstream_url, priority, health_score, last_failure_at, enabled
 		  FROM channel_source
 		 WHERE channel_id = $1 AND enabled
-		 ORDER BY priority ASC, health_score DESC, provider_id ASC, id ASC`, channelID)
+		 ORDER BY CASE WHEN health_score >= 0.5 OR (last_failure_at IS NOT NULL AND last_failure_at <= now() - interval '6 hours') THEN 0 ELSE 1 END ASC,
+		          CASE WHEN health_score >= 0.5 OR (last_failure_at IS NOT NULL AND last_failure_at <= now() - interval '6 hours') THEN priority ELSE 0 END ASC,
+		          health_score DESC, priority ASC, provider_id ASC, id ASC`, channelID)
 	if err != nil {
 		return nil, err
 	}
