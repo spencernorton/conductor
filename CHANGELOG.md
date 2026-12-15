@@ -3,6 +3,12 @@
 All notable changes to Conductor are recorded here. Versions follow
 [semantic versioning](https://semver.org/); each release is a tag on `main`.
 
+## 0.67.0 — 2026-12-12
+
+- A recently degraded source (`health_score` below 0.5, with its last failure unknown or within the last 6 hours) is tried after healthy backups, both when a channel tunes and in the DVR capacity forecast. After the 6-hour cooldown it is eligible for a recovery probe again.
+- Consecutive finite black-placeholder verdicts on a source back off along 1 m, 4 m, 15 m and 30 m (entries expire after 60 m) instead of retrying every minute. The strikes clear only once validated media reaches the client.
+- `CONDUCTOR_TRUSTED_CIDRS` optionally restricts the unauthenticated HDHomeRun, stream, XMLTV, metrics, poster and root routes to direct TCP peers in those ranges, and `CONDUCTOR_LOGO_CIDRS` adds peers that may fetch `/logos/{filename}`. `X-Forwarded-For` is ignored, IPv4-mapped IPv6 peers are unmapped, and a malformed or empty list is rejected. Both are documented in `.env.example` and `docs/OPERATIONS.md`.
+
 ## 0.66.0 — 2026-11-26
 
 - A pump started from `/jellyfin/auto` hands up to 1 s of its startup lead (`CONDUCTOR_LIVE_STARTUP_LEAD`) to the client as a burst: after the usual hold, the validated prefix and that second leave together at the maximum recovery rate instead of trickling out in real time. Jellyfin's player reaches its start buffer about a second sooner, and that part of the margin sits in the client's buffer. The rest of the lead (3 s by default) stays queued in Conductor, so a Plex or DVR client that joins the channel later still has that reservoir against origin stalls. The burst runs only while every subscriber on the pump came in through `/jellyfin`; a Plex or DVR subscriber attaching ends it at once, and whatever is still queued stays as Conductor's reservoir. Pumps started by Plex (`/auto`) or the DVR are unchanged. New counters: `conductor_relay_lead_bursts_total` and `conductor_relay_lead_bursts_ended_total`.
