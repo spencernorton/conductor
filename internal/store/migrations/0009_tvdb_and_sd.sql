@@ -46,7 +46,7 @@ CREATE TABLE sd_credentials (
 -- channel.epg_channel_id field (set to the SD station_id).
 CREATE TABLE sd_lineup (
     id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    sd_lineup_id text NOT NULL UNIQUE,            -- e.g. "USA-OTA-80127"
+    sd_lineup_id text NOT NULL UNIQUE,            -- e.g. "USA-OTA-90210"
     name         text NOT NULL,
     location     text NOT NULL DEFAULT '',
     enabled      boolean NOT NULL DEFAULT true,

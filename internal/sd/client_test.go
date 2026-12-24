@@ -81,11 +81,11 @@ func newFakeSD(t *testing.T, username, password string) *fakeSD {
 		f.statusCalls.Add(1)
 		_, _ = w.Write([]byte(`{
 			"code":0, "account":{"expires":"2027-05-06","maxLineups":4},
-			"lineups":[{"lineup":"USA-OTA-80127","modified":"2026-05-06T12:00:00Z","uri":"/lineups/USA-OTA-80127","name":"Denver OTA"}]
+			"lineups":[{"lineup":"USA-OTA-90210","modified":"2026-05-06T12:00:00Z","uri":"/lineups/USA-OTA-90210","name":"Local OTA"}]
 		}`))
 	})
 
-	mux.HandleFunc("/lineups/USA-OTA-80127", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/lineups/USA-OTA-90210", func(w http.ResponseWriter, r *http.Request) {
 		if !check(w, r) {
 			return
 		}
@@ -93,7 +93,7 @@ func newFakeSD(t *testing.T, username, password string) *fakeSD {
 		_, _ = w.Write([]byte(`{
 			"stations":[{"stationID":"66442","name":"KMGH-DT","callsign":"KMGH"}],
 			"map":[{"stationID":"66442","channel":"7.1"}],
-			"metadata":{"lineup":"USA-OTA-80127","modified":"2026-05-06T12:00:00Z"}
+			"metadata":{"lineup":"USA-OTA-90210","modified":"2026-05-06T12:00:00Z"}
 		}`))
 	})
 
@@ -191,7 +191,7 @@ func TestSDLoginHashesPasswordCorrectly(t *testing.T) {
 	if st.Code != 0 {
 		t.Errorf("code: got %d", st.Code)
 	}
-	if len(st.Lineups) != 1 || st.Lineups[0].Lineup != "USA-OTA-80127" {
+	if len(st.Lineups) != 1 || st.Lineups[0].Lineup != "USA-OTA-90210" {
 		t.Errorf("lineups: %+v", st.Lineups)
 	}
 	if f.loginCalls.Load() != 1 {
@@ -219,7 +219,7 @@ func TestSDGetLineupAndSchedules(t *testing.T) {
 	f := newFakeSD(t, "u", "p")
 	c := sd.New(f.srv.URL, "u", "p")
 
-	lineup, err := c.GetLineup(context.Background(), "USA-OTA-80127")
+	lineup, err := c.GetLineup(context.Background(), "USA-OTA-90210")
 	if err != nil {
 		t.Fatal(err)
 	}

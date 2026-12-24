@@ -31,7 +31,7 @@ CREATE TABLE dvr_recording (
     scheduled_end   timestamptz NOT NULL,
     -- Lifecycle
     state           dvr_recording_state NOT NULL DEFAULT 'scheduled',
-    requested_by    text NOT NULL DEFAULT '',  -- "torznab:sonarr" | "admin:spencer" | etc.
+    requested_by    text NOT NULL DEFAULT '',  -- "torznab:sonarr" | "admin:alice" | etc.
     -- Output
     output_path     text NOT NULL DEFAULT '',
     bytes_written   bigint NOT NULL DEFAULT 0,
