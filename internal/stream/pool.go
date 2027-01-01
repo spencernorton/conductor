@@ -84,6 +84,37 @@ var ErrPoolClosed = errors.New("stream pool closed")
 // final pump teardown and mid-gap relocation. Local ffmpeg faults and input
 // evidence too weak to blame the provider must never decay source health,
 // even if a future TranscodeStreamer path defensively reaches relocation.
+// isCredentialSuspectFailure reports failures that commonly come from a single
+// expired, blocked, or unauthorized provider credential rather than a dead
+// channel across the whole provider: finite black placeholders and HTTP
+// 401/403/451 responses. When a provider has another enabled credential with a
+// free slot, relocation tries that credential on the same source before
+// demoting the source or falling back to a lower-priority feed.
+func isCredentialSuspectFailure(err error) bool {
+	if errors.Is(err, ErrPlaceholderMedia) {
+		return true
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.Code {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusUnavailableForLegalReasons:
+			return true
+		}
+	}
+	return false
+}
+
+func uuidMapKeys(m map[uuid.UUID]bool) []uuid.UUID {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]uuid.UUID, 0, len(m))
+	for id := range m {
+		out = append(out, id)
+	}
+	return out
+}
+
 func shouldMarkSourceFailure(err error) bool {
 	return err != nil &&
 		!errors.Is(err, errLocalTranscodeFailure) &&
@@ -712,6 +743,7 @@ func (p *Pool) relocateStream(
 	ctx context.Context,
 	streamID, channelID uuid.UUID,
 	exclude []uuid.UUID,
+	excludeCreds []uuid.UUID,
 ) (store.Lease, error) {
 	roleLock := p.channelRoleLock(channelID)
 	if err := roleLock.Lock(ctx); err != nil {
@@ -736,7 +768,7 @@ func (p *Pool) relocateStream(
 		err  error
 	)
 	if liveClients > 0 || len(reserves) == 0 {
-		next, err = p.db.RelocateStream(ctx, streamID, channelID, exclude, p.resolver)
+		next, err = p.db.RelocateStreamExcludingCredentials(ctx, streamID, channelID, exclude, excludeCreds, p.resolver)
 	} else {
 		liveReserve := 0
 		for reserve := range reserves {
@@ -744,7 +776,7 @@ func (p *Pool) relocateStream(
 				liveReserve = reserve
 			}
 		}
-		next, err = p.db.RelocateDVRStream(ctx, streamID, channelID, exclude, p.resolver,
+		next, err = p.db.RelocateDVRStreamExcludingCredentials(ctx, streamID, channelID, exclude, excludeCreds, p.resolver,
 			store.DVRLeasePolicy{LiveReserve: liveReserve})
 	}
 	if err == nil {
@@ -1535,6 +1567,7 @@ func (p *Pool) getOrStartStreamer(
 	// All callbacks fire from the single pump goroutine, so plain access
 	// is safe.
 	srcID := lease.ChannelSourceID
+	credID := lease.CredentialID
 	hasDeliveredMedia := false
 	stableSourceID := uuid.Nil
 	// Construct the heartbeat worker only after the pump wins the final
@@ -1550,6 +1583,8 @@ func (p *Pool) getOrStartStreamer(
 	// EOF after their connection cap, and clearing on headers made those
 	// sources ping-pong forever. Only the pump goroutine touches it.
 	failedThisGap := make(map[uuid.UUID]bool)
+	placeholderThisGap := make(map[uuid.UUID]bool)
+	failedCredsBySource := make(map[uuid.UUID]map[uuid.UUID]bool)
 	var pump streamPump
 	physicalExit := make(chan struct{})
 
@@ -1564,6 +1599,8 @@ func (p *Pool) getOrStartStreamer(
 	onStable := func() {
 		stableSourceID = srcID
 		clear(failedThisGap)
+		clear(placeholderThisGap)
+		clear(failedCredsBySource)
 	}
 	onExit := func(err error) {
 		// Streamer/TranscodeStreamer invokes OnExit only after the current
@@ -1655,21 +1692,69 @@ func (p *Pool) getOrStartStreamer(
 			relocateTimeout = startupRelocateTimeout
 		}
 		failedSourceID := srcID
-		if shouldMarkSourceFailure(cause) {
-			p.markSourceFailureAdvisory(failedSourceID)
-		}
-		failedThisGap[failedSourceID] = true
+		failedCredID := credID
+		isPlaceholder := errors.Is(cause, ErrPlaceholderMedia)
+		credSuspect := isCredentialSuspectFailure(cause) && failedCredID != uuid.Nil
 
-		// Relocation gets its own complete budget. Health persistence above is
+		// Relocation gets its own complete budget. Health persistence below is
 		// advisory and may be lock-delayed without stealing Plex startup time.
 		bg, cancel := context.WithTimeout(context.Background(), relocateTimeout)
 		defer cancel()
 
-		exclude := make([]uuid.UUID, 0, len(failedThisGap))
-		for id := range failedThisGap {
-			exclude = append(exclude, id)
+		var (
+			next store.Lease
+			err  error
+		)
+		if credSuspect {
+			// Try an alternate enabled credential on the same source before
+			// demoting the channel source itself: an expired or blocked account
+			// returns black_placeholder/401/403/451 even when sibling accounts
+			// on the same provider stream cleanly. Keep credential exclusions
+			// scoped per source so a single-credential provider with an off-air
+			// primary can still fail over to a distinct live backup source.
+			credsForSrc := failedCredsBySource[failedSourceID]
+			if credsForSrc == nil {
+				credsForSrc = make(map[uuid.UUID]bool)
+				failedCredsBySource[failedSourceID] = credsForSrc
+			}
+			credsForSrc[failedCredID] = true
+			next, err = p.relocateStream(bg, streamID, channelID,
+				uuidMapKeys(failedThisGap), uuidMapKeys(credsForSrc))
+			if err == nil && next.ChannelSourceID == failedSourceID && next.CredentialID != failedCredID {
+				metrics.Failovers.Inc()
+				p.logger.Info("mid-stream credential failover on same source",
+					"stream", streamID, "source", srcID,
+					"from_credential", failedCredID, "to_credential", next.CredentialID,
+					"cause", cause)
+				srcID = next.ChannelSourceID
+				credID = next.CredentialID
+				return next.UpstreamURL, true, nil
+			}
+			// No alternate credential rescued failedSourceID; mark the source
+			// failed for this gap and decay its advisory health.
+			if shouldMarkSourceFailure(cause) {
+				p.markSourceFailureAdvisory(failedSourceID)
+			}
+			failedThisGap[failedSourceID] = true
+			if isPlaceholder {
+				placeholderThisGap[failedSourceID] = true
+			}
+			// If excluding failedSourceID's credential also blocked another
+			// untried source on the same provider, try remaining sources with
+			// no credential exclusion before declaring exhaustion.
+			if errors.Is(err, store.ErrNoSlot) {
+				next, err = p.relocateStream(bg, streamID, channelID,
+					uuidMapKeys(failedThisGap), nil)
+			}
+		} else {
+			if shouldMarkSourceFailure(cause) {
+				p.markSourceFailureAdvisory(failedSourceID)
+			}
+			failedThisGap[failedSourceID] = true
+			delete(placeholderThisGap, failedSourceID)
+			next, err = p.relocateStream(bg, streamID, channelID,
+				uuidMapKeys(failedThisGap), nil)
 		}
-		next, err := p.relocateStream(bg, streamID, channelID, exclude)
 		if errors.Is(err, store.ErrNoSlot) {
 			// Every non-excluded source returned no slot. Distinguish two
 			// cases (audit S2):
@@ -1684,15 +1769,36 @@ func (p *Pool) getOrStartStreamer(
 			//    wait and the growing backoff + reconnectWindow terminate the
 			//    stream cleanly. failedThisGap is left intact so subsequent
 			//    cycles short-circuit straight back here (no fresh relocate),
-			//    keeping it a backoff loop, not a tight spin. onRunning clears
+			//    keeping it a backoff loop, not a tight spin. onStable clears
 			//    failedThisGap if a source ever comes back, re-enabling
 			//    failover.
+			//
+			//    Exception: if the current source failed with a finite black
+			//    placeholder (which sits in placeholderCooldown for 1-30m,
+			//    longer than reconnectWindow) while at least one other source
+			//    only had a transient non-placeholder error, move once off the
+			//    placeholder onto that retryable source so backoff retries can
+			//    actually recover without ping-ponging.
 			//
 			//  - Single-source channel (or a genuinely transient slot blip):
 			//    excluding the only source always yields ErrNoSlot, and the
 			//    correct behavior is a plain reconnect to that same source.
 			total, cErr := p.db.CountEnabledSourcesForChannel(bg, channelID)
 			if cErr == nil && total > 0 && len(failedThisGap) >= total {
+				if placeholderThisGap[srcID] && len(placeholderThisGap) < len(failedThisGap) {
+					rescue, rescueErr := p.relocateStream(bg, streamID, channelID,
+						uuidMapKeys(placeholderThisGap), nil)
+					if rescueErr == nil && rescue.ChannelSourceID != srcID {
+						metrics.SlateHolds.Inc()
+						p.logger.Info("all sources exhausted this gap; switching slate retry off placeholder source",
+							"stream", streamID, "channel", channelID,
+							"from_source", srcID, "to_source", rescue.ChannelSourceID,
+							"sources_tried", len(failedThisGap), "cause", cause)
+						srcID = rescue.ChannelSourceID
+						credID = rescue.CredentialID
+						return rescue.UpstreamURL, true, nil
+					}
+				}
 				metrics.SlateHolds.Inc()
 				p.logger.Info("all sources exhausted this gap; holding on slate",
 					"stream", streamID, "channel", channelID,
@@ -1701,7 +1807,9 @@ func (p *Pool) getOrStartStreamer(
 			}
 			// Fresh cycle: current (just-failed) source included.
 			clear(failedThisGap)
-			next, err = p.relocateStream(bg, streamID, channelID, nil)
+			clear(placeholderThisGap)
+			clear(failedCredsBySource)
+			next, err = p.relocateStream(bg, streamID, channelID, nil, nil)
 		}
 		if err != nil {
 			if errors.Is(err, store.ErrRelocationStateUnknown) {
@@ -1731,6 +1839,7 @@ func (p *Pool) getOrStartStreamer(
 				"to_source", next.ChannelSourceID, "cause", cause)
 		}
 		srcID = next.ChannelSourceID
+		credID = next.CredentialID
 		return next.UpstreamURL, true, nil
 	}
 

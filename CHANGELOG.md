@@ -3,6 +3,12 @@
 All notable changes to Conductor are recorded here. Versions follow
 [semantic versioning](https://semver.org/); each release is a tag on `main`.
 
+## 0.68.0 — 2027-01-01
+
+- When a source returns a credential-suspect failure (finite black placeholder or HTTP 401/403/451) and its provider has another enabled credential with free capacity, mid-stream relocation rotates to that alternate credential on the same source before demoting the source or falling back to a lower-priority feed.
+- When every source on a channel fails in the same reconnect gap and the current source is parked on a finite black placeholder (blocked by placeholder cooldown for 1–30 minutes) while another source only suffered a transient transport error, Conductor moves the slate-hold retry target once off the placeholder back onto the retryable source instead of spinning on local placeholder cooldown until the reconnect window expires.
+- Live MPEG-TS pacing detects sustained sub-realtime starvation (12 or more underflow re-anchors spanning at least 15 seconds inside a 30-second rolling window) and triggers mid-stream failover (`conductor_relay_sustained_underflow_failures_total`). For transcoded streams, attribution distinguishes upstream starvation from local FFmpeg stdin backpressure so a slow local transcode restarts locally without penalizing provider health.
+
 ## 0.67.0 — 2026-12-12
 
 - A recently degraded source (`health_score` below 0.5, with its last failure unknown or within the last 6 hours) is tried after healthy backups, both when a channel tunes and in the DVR capacity forecast. After the 6-hour cooldown it is eligible for a recovery probe again.

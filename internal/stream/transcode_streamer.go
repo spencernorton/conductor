@@ -724,6 +724,16 @@ func (s *TranscodeStreamer) runOnce(ctx context.Context) (gotBytes, upstreamFaul
 	var inputContinuityFaultMu sync.Mutex
 	var inputContinuityFault *avContinuityError
 	var stdinWriteInFlight atomic.Bool
+	var stdinWriteStartedUnixNS atomic.Int64
+	var lastStdinBlockUnixNS atomic.Int64
+	const stdinBackpressureThreshold = 250 * time.Millisecond
+	stdinBackpressured := func(now time.Time) bool {
+		if started := stdinWriteStartedUnixNS.Load(); started > 0 && now.Sub(time.Unix(0, started)) >= stdinBackpressureThreshold {
+			return true
+		}
+		ns := lastStdinBlockUnixNS.Load()
+		return ns > 0 && now.Sub(time.Unix(0, ns)) <= sustainedUnderflowWindow
+	}
 	var providerReadInFlight atomic.Bool
 	var providerReadStartedUnixNS atomic.Int64
 	var upstreamFlow upstreamFlowEvidence
@@ -920,12 +930,18 @@ func (s *TranscodeStreamer) runOnce(ctx context.Context) (gotBytes, upstreamFaul
 					continue
 				}
 				stdinFed.Store(true)
+				writeStarted := time.Now()
+				stdinWriteStartedUnixNS.Store(writeStarted.UnixNano())
 				stdinWriteInFlight.Store(true)
 				if hooks := s.inputPumpHooks; hooks != nil && hooks.onWriteStart != nil {
 					hooks.onWriteStart()
 				}
 				written, werr := runner.Stdin().Write(checked)
 				stdinWriteInFlight.Store(false)
+				stdinWriteStartedUnixNS.Store(0)
+				if time.Since(writeStarted) >= stdinBackpressureThreshold {
+					lastStdinBlockUnixNS.Store(time.Now().UnixNano())
+				}
 				if written > 0 {
 					upstreamFlow.record(written, time.Now())
 				}
@@ -1060,7 +1076,7 @@ func (s *TranscodeStreamer) runOnce(ctx context.Context) (gotBytes, upstreamFaul
 					if errors.Is(paceErr, errTransportSkipStale) {
 						paceErr = fmt.Errorf("%w: %w", errTransportStaleChunk, paceErr)
 					}
-					upstreamFault, pacingErr := transcodePacingFailure(attempt, paceErr)
+					upstreamFault, pacingErr := transcodePacingFailureWithBackpressure(attempt, paceErr, stdinBackpressured(time.Now()))
 					return upstreamFault, pacingErr
 				}
 				remaining = remaining[n:]
@@ -1504,6 +1520,10 @@ func transcodeRelayBufferFailure(attempt *upstreamAttempt, cause error) (bool, e
 }
 
 func transcodePacingFailure(attempt *upstreamAttempt, cause error) (bool, error) {
+	return transcodePacingFailureWithBackpressure(attempt, cause, false)
+}
+
+func transcodePacingFailureWithBackpressure(attempt *upstreamAttempt, cause error, stdinBackpressured bool) (bool, error) {
 	if errors.Is(cause, errTransportAttemptBoundary) ||
 		errors.Is(cause, errTransportProgramMapStall) {
 		// The output clock crossed an explicit or corrupt boundary. Restart the
@@ -1514,6 +1534,16 @@ func transcodePacingFailure(attempt *upstreamAttempt, cause error) (bool, error)
 	}
 	if errors.Is(cause, errTransportStaleChunk) {
 		return false, attempt.wrap("transport_pace", localTranscodeFailure(cause))
+	}
+	if errors.Is(cause, errTransportSustainedUnderflow) {
+		// If FFmpeg absorbed every input chunk without stdin backpressure,
+		// sustained underflow proves the upstream origin is starving below
+		// realtime; fail over and decay source health. If stdin blocked,
+		// restart the local transcode pipeline without blaming the provider.
+		if stdinBackpressured {
+			return false, attempt.wrap("transport_pace", localTranscodeFailure(cause))
+		}
+		return true, attempt.wrap("transport_pace", cause)
 	}
 	if errors.Is(cause, errTransportRelayBacklog) {
 		// The private lookahead proved this exact source prefix cannot be

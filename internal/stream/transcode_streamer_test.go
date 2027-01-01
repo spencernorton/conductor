@@ -2579,3 +2579,52 @@ func TestTranscodeStartupLeadHoldSurvivesOriginPause(t *testing.T) {
 		t.Fatalf("provider read watchdog killed the origin's burst pause during the startup hold: %v", err)
 	}
 }
+
+func TestTranscodePacingFailureSustainedUnderflowAttribution(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		stdinBackpressured bool
+		upstreamFault      bool
+		localFault         bool
+		markSource         bool
+	}{
+		{
+			name:               "upstream starvation without stdin backpressure",
+			stdinBackpressured: false,
+			upstreamFault:      true,
+			localFault:         false,
+			markSource:         true,
+		},
+		{
+			name:               "local ffmpeg stdin backpressure",
+			stdinBackpressured: true,
+			upstreamFault:      false,
+			localFault:         true,
+			markSource:         false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := newUpstreamAttempt(context.Background(), "http://provider.test/live",
+				"underflow-attribution", testLogger(), time.Minute)
+			defer attempt.Close()
+
+			upstreamFault, err := transcodePacingFailureWithBackpressure(
+				attempt, errTransportSustainedUnderflow, tc.stdinBackpressured)
+			if upstreamFault != tc.upstreamFault {
+				t.Fatalf("upstreamFault=%v, want %v", upstreamFault, tc.upstreamFault)
+			}
+			if !errors.Is(err, errTransportSustainedUnderflow) {
+				t.Fatalf("err=%v, want wrapped errTransportSustainedUnderflow", err)
+			}
+			if got := diagnosticReason(err); got != "sustained_underflow" {
+				t.Fatalf("diagnosticReason=%q, want sustained_underflow", got)
+			}
+			if got := errors.Is(err, errLocalTranscodeFailure); got != tc.localFault {
+				t.Fatalf("localFault=%v, want %v: %v", got, tc.localFault, err)
+			}
+			if got := shouldMarkSourceFailure(err); got != tc.markSource {
+				t.Fatalf("shouldMarkSourceFailure=%v, want %v: %v", got, tc.markSource, err)
+			}
+		})
+	}
+}
