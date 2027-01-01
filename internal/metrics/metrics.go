@@ -114,6 +114,7 @@ var (
 	RelaySkipAheadChunks            = NewCounter("conductor_relay_skip_ahead_chunks_total", "Media chunks discarded by live-edge skip episodes.")
 	RelayRecoveryEpochs             = NewCounter("conductor_relay_recovery_epochs_total", "Live MPEG-TS pacing epochs accelerated to drain a validated prefix or a shared-arrival batch.")
 	RelayUnderflowReanchors         = NewCounter("conductor_relay_underflow_reanchors_total", "Live pacing schedules re-anchored after a source pause outlived the queued lead; the returning media is kept as lead, not raced to the live edge.")
+	RelaySustainedUnderflowFailures = NewCounter("conductor_relay_sustained_underflow_failures_total", "Live MPEG-TS pacing attempts aborted after repeated underflow re-anchors proved sustained sub-realtime delivery.")
 	RelayLeadTrimEpochs             = NewCounter("conductor_relay_lead_trim_epochs_total", "Bounded 2x pacing epochs that trimmed a retained lead back below the reservoir high-water mark.")
 	RelayLeadBursts                 = NewCounter("conductor_relay_lead_bursts_total", "Startup leads handed to lead-burst (Jellyfin) clients as a burst instead of queued as relay reservoir.")
 	RelayLeadBurstsEnded            = NewCounter("conductor_relay_lead_bursts_ended_total", "Startup lead bursts cut short because the pump stopped serving only lead-burst clients (a Plex or DVR subscriber attached, or the last one left).")

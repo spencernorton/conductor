@@ -2842,3 +2842,70 @@ func pcrTestNonPCRPacket(pid int, discontinuity bool) []byte {
 	}
 	return packet
 }
+
+func TestTransportPCRPacerAbortsOnSustainedUnderflow(t *testing.T) {
+	beforeFailures := metrics.RelaySustainedUnderflowFailures.Value()
+	wall := time.Unix(1_700_000_000, 0)
+	pacer := testTransportPCRPacer(false)
+	pacer.now = func() time.Time { return wall }
+	pacer.wait = func(_ context.Context, delay time.Duration) error {
+		wall = wall.Add(delay)
+		return nil
+	}
+
+	// Establish origin at PCR = 0.
+	if err := pacer.Wait(context.Background(), pcrTestChunk(0, false), wall); err != nil {
+		t.Fatalf("origin wait: %v", err)
+	}
+
+	// A brief burst of 11 re-anchors over 11s must NOT abort: either below the
+	// count threshold or below the 15s minimum span.
+	mediaClock := time.Duration(0)
+	for i := 1; i <= 11; i++ {
+		mediaClock += 100 * time.Millisecond
+		wall = wall.Add(1 * time.Second) // 900ms behind (> 500ms maxTransportPaceBehind)
+		chunk := pcrTestChunk(durationTicks(mediaClock, transportClockRate), false)
+		if err := pacer.Wait(context.Background(), chunk, wall); err != nil {
+			t.Fatalf("reanchor %d (below threshold/span) returned unexpected error: %v", i, err)
+		}
+	}
+
+	// Advance past the 15s span from the first re-anchor on the 12th re-anchor:
+	// now 12 re-anchors span >=15s inside the 30s window and must abort.
+	mediaClock += 100 * time.Millisecond
+	wall = wall.Add(6 * time.Second)
+	chunk := pcrTestChunk(durationTicks(mediaClock, transportClockRate), false)
+	err := pacer.Wait(context.Background(), chunk, wall)
+	if !errors.Is(err, errTransportSustainedUnderflow) {
+		t.Fatalf("12th reanchor over >=15s err=%v, want errTransportSustainedUnderflow", err)
+	}
+	if delta := metrics.RelaySustainedUnderflowFailures.Value() - beforeFailures; delta != 1 {
+		t.Fatalf("sustained underflow metric delta=%d, want 1", delta)
+	}
+}
+
+func TestTransportPCRPacerIgnoresIsolatedUnderflowsAcrossWindow(t *testing.T) {
+	wall := time.Unix(1_700_000_000, 0)
+	pacer := testTransportPCRPacer(false)
+	pacer.now = func() time.Time { return wall }
+	pacer.wait = func(_ context.Context, delay time.Duration) error {
+		wall = wall.Add(delay)
+		return nil
+	}
+
+	if err := pacer.Wait(context.Background(), pcrTestChunk(0, false), wall); err != nil {
+		t.Fatalf("origin wait: %v", err)
+	}
+
+	// Two re-anchors every 10s (6 per 30s window) must never trigger sustained
+	// underflow even across a long run.
+	mediaClock := time.Duration(0)
+	for i := 0; i < 20; i++ {
+		mediaClock += 100 * time.Millisecond
+		wall = wall.Add(5 * time.Second)
+		chunk := pcrTestChunk(durationTicks(mediaClock, transportClockRate), false)
+		if err := pacer.Wait(context.Background(), chunk, wall); err != nil {
+			t.Fatalf("isolated reanchor %d returned unexpected error: %v", i, err)
+		}
+	}
+}

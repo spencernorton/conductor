@@ -40,6 +40,13 @@ const (
 	// captured real loss burned ~16 KB; a stream burning more than this is not
 	// realigning, it is dying, and deserves a fresh attempt.
 	maxTransportResyncDropBytes = 256 * 1024
+	// Sustained sub-realtime starvation detection: an origin trickling below
+	// media bitrate never trips the idle read timeout, yet forces continuous
+	// underflow re-anchors and player buffering. Require both a rolling count
+	// and a minimum elapsed span so isolated multi-second pauses stay absorbed.
+	sustainedUnderflowWindow    = 30 * time.Second
+	sustainedUnderflowMinSpan   = 15 * time.Second
+	sustainedUnderflowThreshold = 12
 )
 
 var errTransportRecoveryBacklog = errors.New("transport recovery exceeds bounded pacing window")
@@ -55,6 +62,7 @@ var errTransportStaleChunk = errors.New("transport chunk exceeds live relay late
 var errTransportRelayBacklog = errors.New("transport relay backlog cannot fit live pacing window")
 var errTransportAttemptBoundary = errors.New("transport clock boundary requires a fresh media attempt")
 var errTransportProgramMapStall = errors.New("selected program map stalled beyond live relay deadline")
+var errTransportSustainedUnderflow = errors.New("transport sustained underflow below realtime")
 
 const (
 	selectedPIDFlag       = byte(1 << 0)
@@ -708,6 +716,7 @@ type transportPCRPacer struct {
 	lastArrival  time.Time
 	lastEmission time.Time
 	lastPCREmit  time.Time
+	underflowAt  []time.Time
 	recoveryRate int
 	pendingRate  int
 	// One-shot, armed with the scanner's resync continuation: the capture-proven
@@ -1197,6 +1206,10 @@ func (p *transportPCRPacer) Wait(ctx context.Context, data []byte, arrivedAt tim
 		p.lastPCREmit = now
 		metrics.RelayClockResets.Inc()
 		metrics.RelayUnderflowReanchors.Inc()
+		if p.recordUnderflow(now) {
+			metrics.RelaySustainedUnderflowFailures.Inc()
+			return errTransportSustainedUnderflow
+		}
 		return nil
 	}
 	if !p.finiteReplay && p.recoveryRate == 0 && p.chunkStep > 0 &&
@@ -1363,6 +1376,20 @@ func (p *transportPCRPacer) rejectStaleBeforeFanout(arrivedAt time.Time) error {
 		arrivedAt = now
 	}
 	return p.rejectStaleLiveChunk(arrivedAt, now)
+}
+
+func (p *transportPCRPacer) recordUnderflow(now time.Time) bool {
+	cutoff := now.Add(-sustainedUnderflowWindow)
+	keep := 0
+	for _, ts := range p.underflowAt {
+		if !ts.Before(cutoff) {
+			p.underflowAt[keep] = ts
+			keep++
+		}
+	}
+	p.underflowAt = append(p.underflowAt[:keep], now)
+	return len(p.underflowAt) >= sustainedUnderflowThreshold &&
+		now.Sub(p.underflowAt[0]) >= sustainedUnderflowMinSpan
 }
 
 func (p *transportPCRPacer) waitEstimatedChunk(

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"sync/atomic"
+	"strings"
 	"testing"
 	"time"
 
@@ -644,4 +645,78 @@ func TestIntegrationRelocateMixedResolverAndDeadlineIsOperational(t *testing.T) 
 		!errors.Is(err, context.DeadlineExceeded) || errors.Is(err, store.ErrNoSlot) {
 		t.Fatalf("mixed relocation resolver/deadline classification err=%v", err)
 	}
+}
+
+func TestIntegrationRelocateExcludingCredentialsRotatesSameSource(t *testing.T) {
+	db := freshDB(t)
+	ctx := context.Background()
+
+	prov, err := db.CreateProvider(ctx, store.Provider{
+		Name: "multi-cred-prov", Kind: "m3u_xtream", BaseURL: "http://provider.test", Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credA, err := db.CreateCredential(ctx, store.ProviderCredential{
+		ProviderID: prov.ID, Username: "expired-acct", PasswordEnc: []byte("pwA"),
+		MaxStreams: 1, Priority: 1, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credB, err := db.CreateCredential(ctx, store.ProviderCredential{
+		ProviderID: prov.ID, Username: "active-acct", PasswordEnc: []byte("pwB"),
+		MaxStreams: 1, Priority: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := db.CreateChannel(ctx, store.Channel{Number: 920.0, Name: "Cred Rotate", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := db.CreateChannelSource(ctx, store.ChannelSource{
+		ChannelID: ch.ID, ProviderID: prov.ID,
+		UpstreamURL: "http://provider.test/live/${USER}/100.ts", Priority: 0, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := templateTestResolver{}
+	lease, err := db.AcquireLease(ctx, ch.ID, resolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.CredentialID != credA.ID {
+		t.Fatalf("initial cred=%s, want prio-1 credA=%s", lease.CredentialID, credA.ID)
+	}
+
+	moved, err := db.RelocateStreamExcludingCredentials(
+		ctx, lease.ActiveStreamID, ch.ID, nil, []uuid.UUID{credA.ID}, resolver)
+	if err != nil {
+		t.Fatalf("relocate excluding credA: %v", err)
+	}
+	if moved.ChannelSourceID != src.ID {
+		t.Fatalf("moved source=%s, want same source %s", moved.ChannelSourceID, src.ID)
+	}
+	if moved.CredentialID != credB.ID {
+		t.Fatalf("moved cred=%s, want credB=%s", moved.CredentialID, credB.ID)
+	}
+	if moved.UpstreamURL != "http://provider.test/live/active-acct/100.ts" {
+		t.Fatalf("moved url=%q, want active-acct", moved.UpstreamURL)
+	}
+
+	// Excluding both credentials must return ErrNoSlot cleanly (not contention).
+	_, err = db.RelocateStreamExcludingCredentials(
+		ctx, lease.ActiveStreamID, ch.ID, nil, []uuid.UUID{credA.ID, credB.ID}, resolver)
+	if !errors.Is(err, store.ErrNoSlot) {
+		t.Fatalf("excluding all creds err=%v, want ErrNoSlot", err)
+	}
+}
+
+type templateTestResolver struct{}
+
+func (templateTestResolver) Resolve(_ context.Context, cred store.ProviderCredential, raw string) (string, error) {
+	return strings.ReplaceAll(raw, "${USER}", cred.Username), nil
 }

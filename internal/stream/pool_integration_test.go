@@ -2775,3 +2775,283 @@ func TestIntegrationDVRStartupOutlastsClientBudgetBeforeProgramme(t *testing.T) 
 	cancel()
 	<-done
 }
+
+type poolCredURLResolver struct{}
+
+func (poolCredURLResolver) Resolve(_ context.Context, cred store.ProviderCredential, raw string) (string, error) {
+	return strings.ReplaceAll(raw, "${USER}", cred.Username), nil
+}
+
+func makeBlackPlaceholderTSForPoolTest(t *testing.T) []byte {
+	t.Helper()
+	for _, bin := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s missing from supported CI image", bin)
+			}
+			t.Skipf("%s not on PATH", bin)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "black-600s.ts")
+	gen := exec.Command("ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=128x72:r=5:d=600",
+		"-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000:d=600",
+		"-map", "0:v:0", "-map", "1:a:0", "-t", "600", "-shortest",
+		"-c:v", "libx264", "-preset", "ultrafast",
+		"-g", "5", "-keyint_min", "5", "-sc_threshold", "0",
+		"-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+		"-f", "mpegts", "-y", path)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generate black TS: %v: %s", err, out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestIntegrationPoolRotatesCredentialOnBlackPlaceholder(t *testing.T) {
+	db := freshStreamDB(t)
+	ctx := context.Background()
+	black := makeBlackPlaceholderTSForPoolTest(t)
+
+	var expiredHits, activeHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/expired-user/") {
+			expiredHits.Add(1)
+			w.Header().Set("Content-Type", "video/mp2t")
+			w.Header().Set("Content-Length", fmt.Sprint(len(black)))
+			_, _ = w.Write(black)
+			return
+		}
+		activeHits.Add(1)
+		w.Header().Set("Content-Type", "video/mp2t")
+		fl, _ := w.(http.Flusher)
+		block := make([]byte, 1024)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+			if _, err := w.Write(block); err != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	prov, err := db.CreateProvider(ctx, store.Provider{
+		Name: "duo-provider", Kind: "m3u_xtream", BaseURL: srv.URL, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credExpired, err := db.CreateCredential(ctx, store.ProviderCredential{
+		ProviderID: prov.ID, Username: "expired-user", PasswordEnc: []byte("pw"),
+		MaxStreams: 1, Priority: 1, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credActive, err := db.CreateCredential(ctx, store.ProviderCredential{
+		ProviderID: prov.ID, Username: "active-user", PasswordEnc: []byte("pw"),
+		MaxStreams: 1, Priority: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := db.CreateChannel(ctx, store.Channel{Number: 921.0, Name: "Cred Rotation Live", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := db.CreateChannelSource(ctx, store.ChannelSource{
+		ChannelID: ch.ID, ProviderID: prov.ID,
+		UpstreamURL: srv.URL + "/live/${USER}/100.ts", Priority: 0, HealthScore: 1.0, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := stream.NewPool(slog.New(slog.NewTextHandler(io.Discard, nil)), db, poolCredURLResolver{})
+	defer pool.Close()
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var w countingWriter
+	served := make(chan error, 1)
+	go func() {
+		_, _, err := pool.ServeWriter(runCtx, &w, ch.ID)
+		served <- err
+	}()
+
+	waitFor(t, "bytes delivered after rotating to active credential", 15*time.Second, func() bool {
+		return w.n.Load() > 32*1024
+	})
+
+	if expiredHits.Load() < 1 || activeHits.Load() < 1 {
+		t.Fatalf("hits expired=%d active=%d, want >=1 each", expiredHits.Load(), activeHits.Load())
+	}
+	var curSrc, curCred uuid.UUID
+	if err := db.Pool.QueryRow(ctx, `SELECT channel_source_id, credential_id FROM active_stream LIMIT 1`).Scan(&curSrc, &curCred); err != nil {
+		t.Fatalf("query active_stream: %v", err)
+	}
+	if curSrc != src.ID || curCred != credActive.ID {
+		t.Fatalf("active_stream=(src=%s, cred=%s), want (src=%s, cred=%s != %s)", curSrc, curCred, src.ID, credActive.ID, credExpired.ID)
+	}
+	var health float32
+	if err := db.Pool.QueryRow(ctx, `SELECT health_score FROM channel_source WHERE id = $1`, src.ID).Scan(&health); err != nil {
+		t.Fatalf("query health_score: %v", err)
+	}
+	if health < 0.99 {
+		t.Fatalf("primary source health=%v decayed despite sibling credential rescue", health)
+	}
+	cancel()
+	<-served
+}
+
+func TestIntegrationPoolBlackPlaceholderStillFailsOverSameSingleCredProvider(t *testing.T) {
+	db := freshStreamDB(t)
+	ctx := context.Background()
+	black := makeBlackPlaceholderTSForPoolTest(t)
+
+	srvBlack := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.Header().Set("Content-Length", fmt.Sprint(len(black)))
+		_, _ = w.Write(black)
+	}))
+	defer srvBlack.Close()
+	srvLive, stopLive := byteServer(t)
+	defer stopLive()
+
+	// Single provider with ONE credential and TWO distinct sources (primary black, backup live).
+	ch, srcs := seedChannel(t, db, 1, srvBlack.URL, srvLive.URL)
+	pool := stream.NewPool(slog.New(slog.NewTextHandler(io.Discard, nil)), db, store.PassthroughResolverForTest{})
+	defer pool.Close()
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var w countingWriter
+	served := make(chan error, 1)
+	go func() {
+		_, _, err := pool.ServeWriter(runCtx, &w, ch.ID)
+		served <- err
+	}()
+
+	waitFor(t, "bytes delivered after failover to backup on same single-cred provider", 15*time.Second, func() bool {
+		return w.n.Load() > 32*1024
+	})
+	var curSrc uuid.UUID
+	if err := db.Pool.QueryRow(ctx, `SELECT channel_source_id FROM active_stream LIMIT 1`).Scan(&curSrc); err != nil {
+		t.Fatalf("query active_stream: %v", err)
+	}
+	if curSrc != srcs[1].ID {
+		t.Fatalf("active source=%s, want backup=%s", curSrc, srcs[1].ID)
+	}
+	cancel()
+	<-served
+}
+
+func TestIntegrationPoolSwitchesSlateRetryOffPlaceholderSource(t *testing.T) {
+	db := freshStreamDB(t)
+	ctx := context.Background()
+	black := makeBlackPlaceholderTSForPoolTest(t)
+
+	// Source A streams live, then drops transiently (returns 503 for 2.5s), then recovers.
+	// Source B always returns the 600s black placeholder (entering placeholderCooldown >= 1m).
+	var aDown atomic.Bool
+	var aConnCancelMu sync.Mutex
+	var aCancel context.CancelFunc
+	var aHitsAfterRecovery atomic.Int32
+	var aRecovered atomic.Bool
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if aDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if aRecovered.Load() {
+			aHitsAfterRecovery.Add(1)
+		}
+		connCtx, cancel := context.WithCancel(r.Context())
+		aConnCancelMu.Lock()
+		aCancel = cancel
+		aConnCancelMu.Unlock()
+		defer cancel()
+
+		w.Header().Set("Content-Type", "video/mp2t")
+		fl, _ := w.(http.Flusher)
+		block := make([]byte, 1024)
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+			if _, err := w.Write(block); err != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.Header().Set("Content-Length", fmt.Sprint(len(black)))
+		_, _ = w.Write(black)
+	}))
+	defer srvB.Close()
+
+	ch, srcs := seedChannel(t, db, 1, srvA.URL, srvB.URL)
+	pool := stream.NewPool(slog.New(slog.NewTextHandler(io.Discard, nil)), db, store.PassthroughResolverForTest{})
+	defer pool.Close()
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var w countingWriter
+	served := make(chan error, 1)
+	go func() {
+		_, _, err := pool.ServeWriter(runCtx, &w, ch.ID)
+		served <- err
+	}()
+
+	// Phase 1: source A delivers live bytes.
+	waitFor(t, "initial bytes from source A", 15*time.Second, func() bool {
+		return w.n.Load() > 32*1024
+	})
+
+	// Phase 2: source A fails transiently -> pump relocates to B (black placeholder) ->
+	// all sources exhausted -> must switch slate retry target back off B onto A.
+	aDown.Store(true)
+	aConnCancelMu.Lock()
+	if aCancel != nil {
+		aCancel()
+	}
+	aConnCancelMu.Unlock()
+
+	// Wait briefly while A is down so B gets classified as black placeholder and enters cooldown.
+	time.Sleep(4 * time.Second)
+	aRecovered.Store(true)
+	aDown.Store(false)
+
+	// Phase 3: pump must recover back onto source A quickly instead of spinning on B's 1m placeholder cooldown.
+	waitFor(t, "recovery back onto source A after transient fault", 20*time.Second, func() bool {
+		return aHitsAfterRecovery.Load() > 0
+	})
+	var curSrc uuid.UUID
+	if err := db.Pool.QueryRow(ctx, `SELECT channel_source_id FROM active_stream LIMIT 1`).Scan(&curSrc); err != nil {
+		t.Fatalf("query active_stream: %v", err)
+	}
+	if curSrc != srcs[0].ID {
+		t.Fatalf("active source after recovery=%s, want source A=%s", curSrc, srcs[0].ID)
+	}
+	cancel()
+	<-served
+}

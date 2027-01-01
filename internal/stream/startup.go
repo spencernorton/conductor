@@ -585,6 +585,7 @@ func (a *upstreamAttempt) wrap(stage string, cause error) error {
 		!errors.Is(cause, errTransportStaleChunk) &&
 		!errors.Is(cause, errTransportRelayBacklog) &&
 		!errors.Is(cause, errTransportAttemptBoundary) &&
+		!errors.Is(cause, errTransportSustainedUnderflow) &&
 		!errors.Is(cause, errTranscodeOutputIdle) {
 		cause = errSourceStartupTimeout
 	}
@@ -743,6 +744,8 @@ func diagnosticReason(err error) string {
 		return "relay_stale_chunk"
 	case errors.Is(err, errTransportRelayBacklog):
 		return "relay_pacing_backlog"
+	case errors.Is(err, errTransportSustainedUnderflow):
+		return "sustained_underflow"
 	case errors.Is(err, errTransportProgramMapStall):
 		return "program_map_stall"
 	case errors.Is(err, errTransportAttemptBoundary):

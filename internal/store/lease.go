@@ -539,7 +539,7 @@ func (db *DB) tryAcquireOnSource(
 			&cred.MaxStreams, &cred.Priority, &cred.Notes, &cred.Enabled, &cred.CreatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return classifyCredentialAdmission(ctx, tx, src.ProviderID, nil)
+			return classifyCredentialAdmission(ctx, tx, src.ProviderID, nil, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("pick credential: %w", err)
@@ -558,7 +558,7 @@ func (db *DB) tryAcquireOnSource(
 		if inUse >= cred.MaxStreams {
 			// A free credential can have been skipped while this full row was
 			// selected. Distinguish that transient lock from true saturation.
-			return classifyCredentialAdmission(ctx, tx, src.ProviderID, nil)
+			return classifyCredentialAdmission(ctx, tx, src.ProviderID, nil, nil)
 		}
 		if dvrPolicy != nil {
 			// READ COMMITTED gives each statement a fresh snapshot. Recheck after
@@ -722,6 +722,7 @@ func classifyCredentialAdmission(
 	tx pgx.Tx,
 	providerID uuid.UUID,
 	excludeStreamID *uuid.UUID,
+	excludeCreds []uuid.UUID,
 ) error {
 	var hasFree bool
 	if err := tx.QueryRow(ctx, `
@@ -730,6 +731,7 @@ func classifyCredentialAdmission(
 			  FROM provider_credential pc
 			 WHERE pc.provider_id = $1
 			   AND pc.enabled
+			   AND ($3::uuid[] IS NULL OR NOT (pc.id = ANY($3::uuid[])))
 			   AND (
 				SELECT COUNT(*)::int
 				  FROM active_stream a
@@ -737,7 +739,7 @@ func classifyCredentialAdmission(
 				   AND a.state IN ('starting','running','draining')
 				   AND ($2::uuid IS NULL OR a.id <> $2)
 			   ) < pc.max_streams
-		)`, providerID, excludeStreamID).Scan(&hasFree); err != nil {
+		)`, providerID, excludeStreamID, excludeCreds).Scan(&hasFree); err != nil {
 		return fmt.Errorf("classify credential capacity: %w", err)
 	}
 	if hasFree {
@@ -769,7 +771,21 @@ func (db *DB) RelocateStream(
 	exclude []uuid.UUID,
 	resolver CredentialResolver,
 ) (Lease, error) {
-	return db.relocateStream(ctx, streamID, channelID, exclude, resolver, nil)
+	return db.relocateStream(ctx, streamID, channelID, exclude, nil, resolver, nil)
+}
+
+// RelocateStreamExcludingCredentials is like RelocateStream but also skips
+// provider credentials listed in excludeCreds so a single-source or
+// same-provider retry can rotate away from an expired or rejected account.
+func (db *DB) RelocateStreamExcludingCredentials(
+	ctx context.Context,
+	streamID uuid.UUID,
+	channelID uuid.UUID,
+	exclude []uuid.UUID,
+	excludeCreds []uuid.UUID,
+	resolver CredentialResolver,
+) (Lease, error) {
+	return db.relocateStream(ctx, streamID, channelID, exclude, excludeCreds, resolver, nil)
 }
 
 // RelocateDVRStream preserves a DVR reservation's live-view floor across
@@ -788,7 +804,24 @@ func (db *DB) RelocateDVRStream(
 	if policy.LiveReserve < 0 {
 		policy.LiveReserve = 0
 	}
-	return db.relocateStream(ctx, streamID, channelID, exclude, resolver, &policy)
+	return db.relocateStream(ctx, streamID, channelID, exclude, nil, resolver, &policy)
+}
+
+// RelocateDVRStreamExcludingCredentials is like RelocateDVRStream while also
+// skipping provider credentials in excludeCreds.
+func (db *DB) RelocateDVRStreamExcludingCredentials(
+	ctx context.Context,
+	streamID uuid.UUID,
+	channelID uuid.UUID,
+	exclude []uuid.UUID,
+	excludeCreds []uuid.UUID,
+	resolver CredentialResolver,
+	policy DVRLeasePolicy,
+) (Lease, error) {
+	if policy.LiveReserve < 0 {
+		policy.LiveReserve = 0
+	}
+	return db.relocateStream(ctx, streamID, channelID, exclude, excludeCreds, resolver, &policy)
 }
 
 func (db *DB) relocateStream(
@@ -796,6 +829,7 @@ func (db *DB) relocateStream(
 	streamID uuid.UUID,
 	channelID uuid.UUID,
 	exclude []uuid.UUID,
+	excludeCreds []uuid.UUID,
 	resolver CredentialResolver,
 	dvrPolicy *DVRLeasePolicy,
 ) (Lease, error) {
@@ -817,7 +851,7 @@ func (db *DB) relocateStream(
 			continue
 		}
 		attempted++
-		l, err := db.tryRelocateOnSource(ctx, streamID, src, resolver, dvrPolicy)
+		l, err := db.tryRelocateOnSource(ctx, streamID, src, excludeCreds, resolver, dvrPolicy)
 		if err == nil {
 			return l, nil
 		}
@@ -878,6 +912,7 @@ func (db *DB) tryRelocateOnSource(
 	ctx context.Context,
 	streamID uuid.UUID,
 	src ChannelSource,
+	excludeCreds []uuid.UUID,
 	resolver CredentialResolver,
 	dvrPolicy *DVRLeasePolicy,
 ) (Lease, error) {
@@ -966,7 +1001,9 @@ func (db *DB) tryRelocateOnSource(
 			SELECT pc.id, pc.provider_id, pc.username, pc.password_enc,
 			       pc.max_streams, pc.priority, pc.notes, pc.enabled, pc.created_at
 			  FROM provider_credential pc
-			 WHERE pc.provider_id = $1 AND pc.enabled
+			 WHERE pc.provider_id = $1
+			   AND pc.enabled
+			   AND ($3::uuid[] IS NULL OR NOT (pc.id = ANY($3::uuid[])))
 			 ORDER BY (
 			       SELECT COUNT(*)::float / pc.max_streams
 			         FROM active_stream a
@@ -977,12 +1014,12 @@ func (db *DB) tryRelocateOnSource(
 			   pc.priority ASC,
 			   pc.created_at ASC
 			 FOR UPDATE OF pc SKIP LOCKED
-			 LIMIT 1`, src.ProviderID, streamID).Scan(
+			 LIMIT 1`, src.ProviderID, streamID, excludeCreds).Scan(
 			&cred.ID, &cred.ProviderID, &cred.Username, &cred.PasswordEnc,
 			&cred.MaxStreams, &cred.Priority, &cred.Notes, &cred.Enabled, &cred.CreatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return classifyCredentialAdmission(ctx, tx, src.ProviderID, &streamID)
+			return classifyCredentialAdmission(ctx, tx, src.ProviderID, &streamID, excludeCreds)
 		}
 		if err != nil {
 			return fmt.Errorf("pick credential: %w", err)
@@ -1001,7 +1038,7 @@ func (db *DB) tryRelocateOnSource(
 		if inUse >= cred.MaxStreams {
 			// A free target credential can have been skipped while this full row
 			// was selected. Apply the same strict classification as acquisition.
-			return classifyCredentialAdmission(ctx, tx, src.ProviderID, &streamID)
+			return classifyCredentialAdmission(ctx, tx, src.ProviderID, &streamID, excludeCreds)
 		}
 		if dvrBudgetMove {
 			// Recheck after the credential lock so any live lease that committed
